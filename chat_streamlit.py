@@ -2,155 +2,92 @@
 """
 Created on Fri Oct 18 09:20:11 2024
 
-@author: Rise Networks
+@author: Feranmi Oyedare
 """
-import sys
-__import__('pysqlite3')
-import pysqlite3
-sys.modules['sqlite3'] = sys.modules["pysqlite3"]
-import chromadb
+import os
 import tempfile
 import streamlit as st
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_community.document_loaders.text import TextLoader
-from langchain_community.document_loaders import Docx2txtLoader
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_chroma import Chroma
-from langchain.chains import RetrievalQA
-from langchain_groq import ChatGroq
-from langchain_ollama import OllamaEmbeddings
-import os
 from dotenv import load_dotenv
-from uuid import uuid4
-import  shutil
+from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_groq import ChatGroq
 
-# Load environment variables
-load_dotenv()
-# Groq_API_KEY
-os.getenv("GROQ_API_KEY")
-os.getenv("GOOGLE_API_KEY")
+load_dotenv()  # local .env file; on Streamlit Cloud the keys come from Secrets
 
-# File Uploading
-uploaded_file = st.sidebar.file_uploader(
-    "Upload document", ["pdf", "docx", "txt"]
-)
-
-if uploaded_file != None:
-    st.sidebar.success("Document Uploaded", icon="✔️")
-else:
-    st.sidebar.warning("Upload a document", icon="⚠️")
-
-# Creating a static header
 st.header("Chat with Document 🤖")
-    
-# Creating the chat box
-container = st.container(border=True, height=300,)
 
-question = st.chat_input("Ask a question")
+if not os.getenv("GROQ_API_KEY") or not os.getenv("GOOGLE_API_KEY"):
+    st.error("Missing API keys. Add GROQ_API_KEY and GOOGLE_API_KEY in the app's Secrets.")
+    st.stop()
 
-# create a function to confirm the document name
-def confirm_document_name(document_name):
-    if document_name[-3:] == "pdf":
-        with tempfile.NamedTemporaryFile(suffix="pdf", delete=False) as file:
-            file.write(uploaded_file.getbuffer())
-            tempfile_path = file.name
-    elif document_name[-3:] == "txt":
-        with tempfile.NamedTemporaryFile(suffix="txt", delete=False) as file:
-            file.write(uploaded_file.getbuffer())
-            tempfile_path = file.name
-    else: 
-        with tempfile.NamedTemporaryFile(suffix="docx", delete=False) as file:
-            file.write(uploaded_file.getbuffer())
-            tempfile_path = file.name
-    #return document name
-    return tempfile_path
 
-# create a function to load the document
-def load_document(document_name):
-    file_name = confirm_document_name(document_name=document_name)
-    if file_name[-3:] == "pdf":
-        loader = PyPDFLoader(file_name)
-    elif file_name[-3:] == "txt":
-        loader = TextLoader(file_name)
-    else:
-        loader = Docx2txtLoader(file_name)
-    # Load the document
-    doc = loader.load()
-    return doc
+def load_file(path, suffix):
+    if suffix == ".pdf":
+        return PyPDFLoader(path).load()
+    if suffix == ".txt":
+        return TextLoader(path, autodetect_encoding=True).load()
+    return Docx2txtLoader(path).load()
 
-# Split the document
-def split_document(document):
-    text_splitter = RecursiveCharacterTextSplitter(
-        separators=["\n\n", "\n"],
-        chunk_size=1500,
-        chunk_overlap=150,
+
+@st.cache_resource(show_spinner="Reading and indexing your document...", max_entries=10)
+def build_retriever(file_bytes: bytes, suffix: str):
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+        f.write(file_bytes)
+        path = f.name
+    docs = load_file(path, suffix)
+    chunks = RecursiveCharacterTextSplitter(
+        separators=["\n\n", "\n", " "], chunk_size=1500, chunk_overlap=150
+    ).split_documents(docs)
+    embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+    store = InMemoryVectorStore.from_documents(chunks, embeddings)
+    return store.as_retriever(search_kwargs={"k": 4})
+
+
+@st.cache_resource
+def get_llm():
+    return ChatGroq(model="openai/gpt-oss-120b", temperature=0, max_tokens=1024, max_retries=2)
+
+
+def answer(question, retriever):
+    docs = retriever.invoke(question)
+    context = "\n\n".join(d.page_content for d in docs)
+    prompt = (
+        "Answer the question using only the context below. "
+        "If the answer is not in the context, say you don't know.\n\n"
+        f"Context:\n{context}\n\nQuestion: {question}"
     )
-    
-    # splitting the document
-    chunks = text_splitter.split_documents(document)
-    return chunks
+    return get_llm().invoke(prompt).content
 
-# Creating a database
-def create_db(embeddings, chunks):
-    db = Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        persist_directory="db",
-        #collection_name="PDF_chat"
-    )
-    return db.as_retriever()
-    
-      
-# define app
-def app():
-    qa = None
-    if uploaded_file:
-        document_name = uploaded_file.name
-        
-        #The file path of the document
-        doc_path = confirm_document_name(document_name=document_name)
-        
-        # The document itself being loaded
-        document = load_document(document_name=document_name)
-        
-        # the document being splitted
-        chunks = split_document(document=document)
 
-        # Initialize our embedding
-        os.getenv("GOOGLE_API_KEY")
-        embeddings =  GoogleGenerativeAIEmbeddings(model="models/embedding-001",
-                                                   google_api_key="AIzaSyBSwnx3RH_HCYV0lVUJp1pyx8baRgFKGw4"
-                                                  )
+uploaded_file = st.sidebar.file_uploader("Upload document", ["pdf", "docx", "txt"])
 
-        # Creating a database
-        vector_db = create_db(embeddings, chunks)
-        container.write([embeddings])
-        
-        os.getenv("GROQ_API_KEY")
-        # Creating LLM using Groq-AI
-        llm = ChatGroq(
-            model="llama3-70b-8192",
-            temperature=0,
-            max_retries=2,
-            max_tokens=1024
-        )
+if uploaded_file is None:
+    st.sidebar.warning("Upload a document", icon="⚠️")
+    st.info("Upload a PDF, DOCX or TXT file in the sidebar to start chatting.")
+    st.stop()
 
-        # Creating a Reqtrieval QA
-        qa = RetrievalQA.from_chain_type(
-            llm=llm,
-            chain_type = "stuff",
-            retriever = vector_db,
-            return_source_documents = True,
-        )
-    return qa
-    
-if question:
-    retrieval_qa = app()
-    response = retrieval_qa.invoke(f"{question}")
-    container.write(f"{question}")   
-    container.write(response["result"])
+st.sidebar.success("Document uploaded", icon="✔️")
 
-    
-if __name__=="__main__":
-    app()
+# Reset the chat when a new document is uploaded
+if st.session_state.get("doc_name") != uploaded_file.name:
+    st.session_state.doc_name = uploaded_file.name
+    st.session_state.messages = []
+
+suffix = os.path.splitext(uploaded_file.name)[1].lower()
+retriever = build_retriever(uploaded_file.getvalue(), suffix)
+
+for m in st.session_state.messages:
+    st.chat_message(m["role"]).write(m["content"])
+
+if question := st.chat_input("Ask a question"):
+    st.chat_message("user").write(question)
+    with st.chat_message("assistant"):
+        with st.spinner("Thinking..."):
+            reply = answer(question, retriever)
+        st.write(reply)
+    st.session_state.messages += [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": reply},
+    ]
